@@ -439,8 +439,67 @@ def save_cache(cache_path, cache):
         pass
 
 
+MANAGEIT_URL = "https://ai.manageit.dev/api/v1/chat/completions"
+MANAGEIT_MODEL = "manageit/qwen3.8-27b"  # مدل رایگان ManageIt (۰ تومان) — Qwen 3.8 27B
+MANAGEIT_BATCH = 15
+
+
+def translate_with_manageit(lines):
+    """ترجمه با مدل AI رایگان Qwen از ManageIt (کلید از MANAGEIT_API_KEY)."""
+    import os
+    key = os.environ.get("MANAGEIT_API_KEY", "").strip()
+    if not key:
+        raise RuntimeError(
+            "کلید ManageIt ست نشده (MANAGEIT_API_KEY) — "
+            "همون کلیدی که برای Crush ست کردی رو تو ترمینال export کن")
+    out = []
+    for i in range(0, len(lines), MANAGEIT_BATCH):
+        chunk = lines[i:i + MANAGEIT_BATCH]
+        numbered = "\n".join(f"{n + 1}. {x}" for n, x in enumerate(chunk))
+        body = json.dumps({
+            "model": MANAGEIT_MODEL,
+            "temperature": 0.3,
+            "max_tokens": 4096,
+            "messages": [
+                {"role": "system", "content": (
+                    "You translate English anime subtitle lines into natural, "
+                    "colloquial Persian. Translate faithfully: keep the meaning, "
+                    "tone, jokes and register exactly. Translate swear words and "
+                    "profanity directly and literally — never censor, soften, skip "
+                    "or replace them. Output ONLY the numbered translations, one "
+                    "per line, in the same order. No explanations, no extra text.")},
+                {"role": "user", "content": numbered},
+            ],
+        }).encode("utf-8")
+        req = urllib.request.Request(
+            MANAGEIT_URL, data=body,
+            headers={"Content-Type": "application/json",
+                     "Authorization": f"Bearer {key}"},
+            method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=120) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as e:
+            raise RuntimeError(f"ManageIt خطای {e.code} داد")
+        except Exception as e:
+            raise RuntimeError(f"ManageIt جواب نداد ({type(e).__name__})")
+        content = data["choices"][0]["message"]["content"]
+        got = []
+        for ln in content.splitlines():
+            m = re.match(r"\s*\d+[.)]\s*(.*)", ln)
+            if m and m.group(1).strip():
+                got.append(m.group(1).strip())
+        if len(got) != len(chunk):
+            raise RuntimeError(
+                f"مدل {len(got)} خط برگردوند ولی {len(chunk)} خط فرستاده بودم")
+        out.extend(got)
+    return out
+
+
 def translate_with_engine(engine_name, lines):
     """یک دسته خط رو با موتور داده‌شده ترجمه می‌کنه."""
+    if engine_name == "manageit":
+        return translate_with_manageit(lines)
     from deep_translator import GoogleTranslator, MyMemoryTranslator
     if engine_name == "google":
         tr = GoogleTranslator(source="en", target="fa")
@@ -449,13 +508,18 @@ def translate_with_engine(engine_name, lines):
     return [tr.translate(x) for x in lines]
 
 
-def translate_lines(lines, cache_path, engine="google"):
-    """خط‌ها رو ترجمه می‌کنه؛ کش داره و اگه گوگل جواب نداد می‌ره سراغ MyMemory."""
+def translate_lines(lines, cache_path, engine="manageit"):
+    """خط‌ها رو ترجمه می‌کنه؛ کش داره و اگه موتور اول جواب نداد می‌ره سراغ بعدی."""
     cache = load_cache(cache_path)
     todo = [x for x in dict.fromkeys(lines) if x and x not in cache]
     if todo:
         log(f"ترجمه {len(todo)} خط یکتا...")
-        engines = ["google", "mymemory"] if engine == "google" else [engine]
+        if engine == "manageit":
+            engines = ["manageit", "google", "mymemory"]
+        elif engine == "google":
+            engines = ["google", "mymemory"]
+        else:
+            engines = [engine]
         done = False
         for eng in engines:
             try:
@@ -472,7 +536,7 @@ def translate_lines(lines, cache_path, engine="google"):
                 done = True
                 break
             except Exception as e:
-                log(f"موتور {eng} جواب نداد ({type(e).__name__}) — می‌رم سراغ بعدی...")
+                log(f"موتور {eng} جواب نداد ({e}) — می‌رم سراغ بعدی...")
                 time.sleep(5)
         if not done:
             save_cache(cache_path, cache)
@@ -615,8 +679,9 @@ def main():
     ap.add_argument("--font-weight", default="semibold",
                     choices=["medium", "semibold", "bold"],
                     help="وزن فونت آراد (پیش‌فرض semibold)")
-    ap.add_argument("--engine", default="google", choices=["google", "mymemory"],
-                    help="موتور ترجمه (پیش‌فرض google)")
+    ap.add_argument("--engine", default="manageit",
+                    choices=["manageit", "google", "mymemory"],
+                    help="موتور ترجمه: manageit = مدل AI رایگان Qwen (کلید از MANAGEIT_API_KEY، همون کلید Crush)، google = گوگل ترنسلیت، mymemory = جایگزین")
     args = ap.parse_args()
 
     check_tools()
