@@ -1,0 +1,5 @@
+downloads/
+.venv/
+__pycache__/
+fonts/
+*.aria2
