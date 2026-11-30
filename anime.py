@@ -125,19 +125,37 @@ def search_nyaa(query):
     return results
 
 
+def _has_quality(title, quality):
+    """کیفیت رو تو اسم تورنت پیدا می‌کنه؛ «(480p)» و «[480p» هر دو قبولن."""
+    return re.search(rf"[\(\[]\s*{re.escape(quality)}\b", title) is not None
+
+
 def pick_torrent(results, quality, episode, group, auto):
     """از بین نتایج، تورنت مناسب رو انتخاب می‌کنه."""
     cands = results
     if group:
-        cands = [r for r in cands if group.lower() in r["title"].lower()]
+        g = [r for r in cands if group.lower() in r["title"].lower()]
+        if g:
+            cands = g
     if quality:
-        cands = [r for r in cands if f"({quality})" in r["title"]]
+        cands = [r for r in cands if _has_quality(r["title"], quality)]
     if episode:
-        # قسمت تکی، نه بچ (بچ‌ها «(38-50)» یا «Batch» دارن)
-        ep_pat = re.compile(rf"[^\d]{episode}[^\d]")
-        cands = [r for r in cands
-                 if ep_pat.search(" " + r["title"] + " ")
-                 and "batch" not in r["title"].lower()]
+        # قسمت تکی: اول الگوی دقیق « - قسمت» (مثل « - 50»)، اگه نبود الگوی آزاد
+        # ولی بچ‌ها (رنج مثل «1-37» یا کلمه Batch/Complete) حذف می‌شن
+        strict_pat = re.compile(rf" - 0?{episode}(?!\d)")
+        strict = [r for r in cands
+                  if strict_pat.search(r["title"])
+                  and "batch" not in r["title"].lower()]
+        if strict:
+            cands = strict
+        else:
+            loose_pat = re.compile(rf"[^\d]{episode}[^\d]")
+            range_pat = re.compile(r"\d+\s*-\s*\d+")
+            cands = [r for r in cands
+                     if loose_pat.search(" " + r["title"] + " ")
+                     and "batch" not in r["title"].lower()
+                     and "complete" not in r["title"].lower()
+                     and not range_pat.search(r["title"])]
     if not cands:
         return None
     cands.sort(key=lambda r: r["seeders"], reverse=True)
@@ -159,9 +177,27 @@ def pick_torrent(results, quality, episode, group, auto):
         log("عدد درست وارد کن.")
 
 
+def pick_batch(results, quality, episode):
+    """بچ کاملی که قسمت خواسته‌شده توش هست (مثلاً Death Note که تکی نداره)."""
+    cands = results
+    if quality:
+        cands = [r for r in cands if _has_quality(r["title"], quality)]
+    out = []
+    for r in cands:
+        m = re.search(r"(\d+)\s*-\s*(\d+)", r["title"])
+        if m:
+            lo, hi = int(m.group(1)), int(m.group(2))
+            if lo <= episode <= hi:
+                out.append(r)
+    if not out:
+        return None
+    out.sort(key=lambda r: r["seeders"], reverse=True)
+    return out[0]
+
+
 # ---------------------------------------------------------------- دانلود تورنت
-def download_torrent(torrent_url, out_dir):
-    """فایل تورنت رو می‌گیره و با aria2 دانلودش می‌کنه."""
+def fetch_torrent_file(torrent_url, out_dir):
+    """فایل تورنت رو می‌گیره."""
     out_dir.mkdir(parents=True, exist_ok=True)
     torrent_file = out_dir / "download.torrent"
     req = urllib.request.Request(
@@ -171,6 +207,11 @@ def download_torrent(torrent_url, out_dir):
             torrent_file.write_bytes(resp.read())
     except Exception as e:
         fail(f"فایل تورنت دانلود نشد ({e})")
+    return torrent_file
+
+
+def run_aria2(torrent_file, out_dir, select_file=None):
+    """با aria2 تورنت رو دانلود می‌کنه؛ اگه select_file داده بشه فقط همون فایل."""
     log("دانلود تورنت شروع شد... (با Ctrl+C می‌تونی نگهش داری، بعداً ادامه می‌ده)")
     cmd = [
         "aria2c",
@@ -179,8 +220,10 @@ def download_torrent(torrent_url, out_dir):
         "--file-allocation=none",
         "--allow-overwrite=true",
         f"--dir={out_dir}",
-        str(torrent_file),
     ]
+    if select_file:
+        cmd.append(f"--select-file={select_file}")
+    cmd.append(str(torrent_file))
     try:
         subprocess.run(cmd, check=True)
     except subprocess.CalledProcessError:
@@ -189,8 +232,60 @@ def download_torrent(torrent_url, out_dir):
         fail("دانلود رو متوقف کردی.")
 
 
+def download_torrent(torrent_url, out_dir, select_file=None):
+    """فایل تورنت رو می‌گیره و با aria2 دانلودش می‌کنه."""
+    torrent_file = fetch_torrent_file(torrent_url, out_dir)
+    run_aria2(torrent_file, out_dir, select_file)
+
+
 def find_videos(out_dir):
     return sorted(out_dir.rglob("*.mkv")) + sorted(out_dir.rglob("*.mp4"))
+
+
+# ---------------------------------------------------------------- فایل‌های داخل تورنت بچ
+def _bdecode(data, i=0):
+    """مینیمال bencode parser — فقط برای خوندن لیست فایل‌های تورنت."""
+    if data[i:i + 1] == b"i":
+        j = data.index(b"e", i)
+        return int(data[i + 1:j]), j + 1
+    if data[i:i + 1] == b"l":
+        out, i = [], i + 1
+        while data[i:i + 1] != b"e":
+            v, i = _bdecode(data, i)
+            out.append(v)
+        return out, i + 1
+    if data[i:i + 1] == b"d":
+        out, i = {}, i + 1
+        while data[i:i + 1] != b"e":
+            k, i = _bdecode(data, i)
+            v, i = _bdecode(data, i)
+            out[k] = v
+        return out, i + 1
+    j = data.index(b":", i)
+    n = int(data[i:j])
+    return data[j + 1:j + 1 + n].decode("utf-8", "replace"), j + 1 + n
+
+
+def list_torrent_files(torrent_path):
+    """لیست فایل‌های داخل تورنت: [(index, path, size)]."""
+    meta, _ = _bdecode(Path(torrent_path).read_bytes())
+    info = meta.get("info", {})
+    files = []
+    if "files" in info:
+        for idx, f in enumerate(info["files"], 1):
+            files.append((idx, "/".join(f["path"]), f["length"]))
+    else:
+        files.append((1, info.get("name", ""), info["length"]))
+    return files
+
+
+def find_episode_file(files, episode):
+    """فایل قسمت خواسته‌شده رو از لیست فایل‌های بچ پیدا می‌کنه."""
+    pat = re.compile(rf"[^\d]({episode:02d}|{episode})[^\d]")
+    for idx, path, size in files:
+        if pat.search(" " + Path(path).name + " "):
+            return idx, path
+    return None, None
 
 
 # ---------------------------------------------------------------- زیرنویس انگلیسی
@@ -544,17 +639,39 @@ def main():
             query = f"{args.group} {query}"
         log(f"جستجو: {query}")
         results = search_nyaa(query)
+        if not results and args.group:
+            # انیمه قدیمیه و اون گروه نداره — بدون گروه دوباره بگرد
+            log(f"با گروه {args.group} چیزی پیدا نشد — بدون گروه دوباره می‌گردم.")
+            query = args.title
+            if args.episode:
+                query += f" - {args.episode}"
+            results = search_nyaa(query)
         if not results:
             fail("چیزی پیدا نشد — اسم انیمه رو چک کن.")
         chosen = pick_torrent(results, args.quality, args.episode,
                               args.group, args.auto)
+        batch_mode = False
+        if not chosen and args.episode:
+            # قسمت تکی نیست؟ بچ کامل رو بگیر و فقط همون یه قسمت رو دانلود کن
+            chosen = pick_batch(results, args.quality, args.episode)
+            batch_mode = chosen is not None
         if not chosen:
             fail("تورنت مناسبی پیدا نشد.")
         log(f"انتخاب شد: {chosen['title']} ({chosen['size']}، {chosen['seeders']} سید)")
         safe_title = "".join(
             c for c in args.title if c.isalnum() or c in " -_").strip()
         dl_dir = out_dir / (safe_title or "anime")
-        download_torrent(chosen["torrent_url"], dl_dir)
+        if batch_mode:
+            log(f"قسمت تکی پیدا نشد — از بچ کامل فقط قسمت {args.episode} دانلود می‌شه.")
+            torrent_file = fetch_torrent_file(chosen["torrent_url"], dl_dir)
+            files = list_torrent_files(torrent_file)
+            idx, path = find_episode_file(files, args.episode)
+            if not idx:
+                fail(f"قسمت {args.episode} تو بچ پیدا نشد.")
+            log(f"فایل قسمت {args.episode}: {Path(path).name}")
+            run_aria2(torrent_file, dl_dir, select_file=idx)
+        else:
+            download_torrent(chosen["torrent_url"], dl_dir)
         out_dir = dl_dir
         videos = find_videos(out_dir)
         if not videos:
